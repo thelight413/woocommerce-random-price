@@ -1,0 +1,21 @@
+# OS junk
+
+.DS_Store
+Thumbs.db
+
+# Node / build
+
+node_modules/
+dist/
+build/
+
+# Composer
+
+vendor/
+composer.lock
+
+# IDE
+
+.vscode/
+.idea/
+*.log
