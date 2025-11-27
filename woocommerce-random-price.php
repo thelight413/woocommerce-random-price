@@ -6,251 +6,6 @@
  */
 defined( 'ABSPATH' ) or die( 'No script kiddies please!' );
 
-include 'ticket-engine.php';
-include 'helpers.php';
-register_activation_hook( __FILE__, 'tcf_create_tickets_table' );
-
-function tcf_create_tickets_table() {
-    global $wpdb;
-
-    $table_name      = $wpdb->prefix . 'tcf_tickets';
-    $charset_collate = $wpdb->get_charset_collate();
-
-    $sql = "
-        CREATE TABLE $table_name (
-            id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-            product_id BIGINT UNSIGNED NOT NULL,
-			variation_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
-            ticket_number DECIMAL(10,2) NOT NULL,
-			prize VARCHAR(255) NULL,
-            status ENUM('available','reserved','sold') NOT NULL DEFAULT 'available',
-            order_id BIGINT UNSIGNED NULL,
-            user_id BIGINT UNSIGNED NULL,
-            reserved_at DATETIME NULL,
-            sold_at DATETIME NULL,
-            UNIQUE KEY product_variation_ticket_unique (product_id, variation_id, ticket_number),
-            KEY product_variation_status_idx (product_id, variation_id, status)
-        ) $charset_collate;
-    ";
-
-    require_once ABSPATH . 'wp-admin/includes/upgrade.php';
-    dbDelta( $sql );
-}
-add_action( 'save_post_product', function( $post_id, $post, $update ) {
-    if ( wp_is_post_revision( $post_id ) || wp_is_post_autosave( $post_id ) ) {
-        return;
-    }
-
-    $product = wc_get_product( $post_id );
-    if ( ! $product ) {
-        return;
-    }
-
-    if ( $product->is_type( 'variable' ) ) {
-        foreach ( $product->get_children() as $variation_id ) {
-            tcf_generate_tickets_for_single_owner( $post_id, $variation_id );
-        }
-    } else {
-        // simple product: variation_id = 0
-        tcf_generate_tickets_for_single_owner( $post_id, 0 );
-    }
-}, 20, 3 );
-
-function tcf_generate_tickets_for_single_owner( $product_id, $variation_id ) {
-    global $wpdb;
-
-    $table    = $wpdb->prefix . 'tcf_tickets';
-    $owner_id = $variation_id ?: $product_id; // where meta lives (variation or parent)
-
-    // --- 1) Read config/meta for this owner ---
-
-    $max_value = get_post_meta( $owner_id, 'max_ticket_value', true );
-    $increment = get_post_meta( $owner_id, 'increment', true );
-    $rounds    = get_post_meta( $owner_id, 'rounds', true );
-    $onlyeven  = get_post_meta( $owner_id, 'onlyeven', true ) === 'yes';
-
-    // Fallback: if max_value not set, use price
-    if ( $max_value === '' || $max_value === null ) {
-        $max_value = get_post_meta( $owner_id, '_price', true );
-    }
-
-    $max_value = (float) $max_value;
-    $increment = $increment !== '' ? (float) $increment : 1.0;
-    $rounds    = $rounds ? (int) $rounds : 1;
-
-    if ( $max_value <= 0 || $increment <= 0 || $rounds <= 0 ) {
-        return; // nothing sensible to generate
-    }
-
-    // Prize map JSON: {"1":"ticket prize","6":"ticket prize"}
-    $prize_json = get_post_meta( $owner_id, 'prize_numbers', true );
-    $prize_raw  = json_decode( $prize_json, true );
-    if ( ! is_array( $prize_raw ) ) {
-        $prize_raw = [];
-    }
-
-    // Normalize prize keys (so "1", "1.0", "1.00" all become "1")
-    $prize_map = [];
-    foreach ( $prize_raw as $k => $v ) {
-        $key               = tcf_normalize_ticket_key( $k );
-        $prize_map[ $key ] = $v;
-    }
-
-    // --- 2) Desired tickets from config ---
-
-    // desired_tickets: key = "1", "2.5", value = ['number' => float, 'prize' => string|null]
-    $desired_tickets = [];
-
-    for ( $r = 0; $r < $rounds; $r++ ) {
-        for ( $v = 1.0; $v <= $max_value + 0.00001; $v += $increment ) {
-            $value = round( $v, 2 );
-
-            if ( $onlyeven && ( (int) $value % 2 !== 0 ) ) {
-                continue;
-            }
-
-            $key   = tcf_normalize_ticket_key( $value );
-            $prize = $prize_map[ $key ] ?? null;
-
-            $desired_tickets[ $key ] = [
-                'number' => $value,
-                'prize'  => $prize,
-            ];
-        }
-    }
-
-    if ( empty( $desired_tickets ) ) {
-        return;
-    }
-
-    // --- 3) Existing tickets for this (product_id, variation_id) ---
-
-    $existing_rows = $wpdb->get_results(
-        $wpdb->prepare(
-            "SELECT ticket_number, status, prize
-             FROM $table
-             WHERE product_id = %d
-               AND variation_id = %d",
-            $product_id,
-            $variation_id
-        ),
-        ARRAY_A
-    );
-
-    $existing_tickets = []; // key = normalized ticket, value = ['status' => ..., 'prize' => ...]
-    $has_used         = false;
-
-    if ( ! empty( $existing_rows ) ) {
-        foreach ( $existing_rows as $row ) {
-            $num    = (float) $row['ticket_number'];
-            $key    = tcf_normalize_ticket_key( $num );
-            $status = $row['status'];
-            $prize  = $row['prize'];
-
-            $existing_tickets[ $key ] = [
-                'status' => $status,
-                'prize'  => $prize,
-            ];
-
-            if ( $status === 'reserved' || $status === 'sold' ) {
-                $has_used = true;
-            }
-        }
-    }
-
-    // --- 4) Strategy: full rebuild vs incremental ---
-
-    if ( empty( $existing_rows ) || ! $has_used ) {
-        // Case 1: no tickets or none reserved/sold -> safe to nuke & rebuild
-        $wpdb->delete(
-            $table,
-            [
-                'product_id'   => $product_id,
-                'variation_id' => $variation_id,
-            ],
-            [ '%d', '%d' ]
-        );
-
-        $insert_values = [];
-        foreach ( $desired_tickets as $key => $info ) {
-            $number = $info['number'];
-            $prize  = $info['prize'];
-
-            $insert_values[] = $wpdb->prepare(
-                "(%d, %d, %f, 'available', %s, NULL, NULL, NULL, NULL)",
-                $product_id,
-                $variation_id,
-                $number,
-                $prize
-            );
-        }
-
-        if ( ! empty( $insert_values ) ) {
-            $sql = "INSERT INTO $table 
-                    (product_id, variation_id, ticket_number, status, prize, order_id, user_id, reserved_at, sold_at) 
-                    VALUES " . implode( ',', $insert_values );
-            $wpdb->query( $sql );
-        }
-
-        return;
-    }
-
-    // Case 2: there ARE reserved/sold tickets -> don't delete, only add/update
-
-    $insert_values = [];
-    $updates       = [];
-
-    foreach ( $desired_tickets as $key => $info ) {
-        $number = $info['number'];
-        $prize  = $info['prize'];
-
-        if ( ! isset( $existing_tickets[ $key ] ) ) {
-            // New ticket number – insert as available
-            $insert_values[] = $wpdb->prepare(
-                "(%d, %d, %f, 'available', %s, NULL, NULL, NULL, NULL)",
-                $product_id,
-                $variation_id,
-                $number,
-                $prize
-            );
-        } else {
-            // Ticket exists; maybe update prize on available ones
-            $existing = $existing_tickets[ $key ];
-            if ( $existing['status'] === 'available' && $existing['prize'] !== $prize ) {
-                $updates[] = [
-                    'number' => $number,
-                    'prize'  => $prize,
-                ];
-            }
-        }
-    }
-
-    // Insert new tickets for this (product_id, variation_id)
-    if ( ! empty( $insert_values ) ) {
-        $sql = "INSERT IGNORE INTO $table 
-                (product_id, variation_id, ticket_number, status, prize, order_id, user_id, reserved_at, sold_at) 
-                VALUES " . implode( ',', $insert_values );
-        $wpdb->query( $sql );
-    }
-
-    // Update prizes on existing available tickets
-    foreach ( $updates as $u ) {
-        $wpdb->update(
-            $table,
-            [ 'prize' => $u['prize'] ],
-            [
-                'product_id'   => $product_id,
-                'variation_id' => $variation_id,
-                'ticket_number'=> $u['number'],
-                'status'       => 'available',
-            ],
-            [ '%s' ],
-            [ '%d', '%d', '%f', '%s' ]
-        );
-    }
-}
-
-
 
 if ( in_array( 'woocommerce/woocommerce.php', apply_filters( 'active_plugins', get_option( 'active_plugins' ) ) ) ) {
 
@@ -344,7 +99,7 @@ function randomizePriceBeforePayment() {
     
     // Get product meta data
     $product_meta = [
-        'even' => get_post_meta($product_id, 'onlyeven', true) ?? '',
+        'even' => get_post_meta($product_id, 'onlyeven', true),
         'increment' => get_post_meta($product_id, 'increment', true),
         'rounds' => get_post_meta($product_id, 'rounds', true) ?: 1,
         'discount' => get_post_meta($product_id, 'discount', true) ?: '',
@@ -375,10 +130,12 @@ function handle_prize_based_pricing($items, $product_id, $prizes_string,$top_pri
 	if($meta['increment'] > 0){
 		$random_array = remove_used_prices($orders, $random_array);
 	}else{
-		$count = get_count_by_products([$product_id]) ?? 0;
+		$count = get_total_sold_by_product_id($product_id) ?? 0;
 		// 			$random_array = array_splice($random_array,0,count(get_total_sold_by_product_id($product_id)));
 	}
+    
 	$prize_numbers = json_decode(get_post_meta($product_id,'prize_numbers',true),true);
+
     foreach ($items as $cart_item_key => $item) {
 		$buy_highest_ticket = $item['_buy_highest_ticket'] ?? false;
 				if($buy_highest_ticket){
@@ -419,6 +176,7 @@ function handle_prize_based_pricing($items, $product_id, $prizes_string,$top_pri
 
 	// 			$item['data']->update_meta_data('ticket_price',$random_array[$rand]);
 			}else{
+				
 				
 			$item['data']->set_price($random_array[$rand]);
 			
@@ -461,14 +219,11 @@ function handle_random_pricing($items, $product_id, $top_price, $meta) {
 		$buy_now = $item['_buy_now'];
 		if($buy_now){
 			//get buy now price from 
-			error_log("BUY NOW PRICE".$meta['buy_now_price']);
 			$buy_now_price = $meta['buy_now_price'];
 			$item['data']->set_price($buy_now_price);
 			WC()->session->set('ticket_price' . $cart_item_key, $random_price);
 		}else{
-			if($increment > 0){
         $item['data']->set_price($random_price);
-			}
 		}
         // Store the random price in the cart item for later use
     }
@@ -479,9 +234,9 @@ function generate_price_array($top_price, $meta) {
     if($meta['increment'] > 0){
 		for ($q = 0; $q < $meta['rounds']; $q++) {
 			for ($i = $meta['increment']; $i <= $top_price; $i += $meta['increment']) {
-// 				if ($meta['even'] && $meta['even'] === 'yes' && $i % 2 !== 0) {
-// 					continue;
-// 				}
+				if ($meta['even'] === 'yes' && $i % 2 !== 0) {
+					continue;
+				}
 				$random_array[] = $i;
 			}
 		}
@@ -655,50 +410,48 @@ $product->update_meta_data( 'buy_now_button', isset( $_POST['buy_now_button'] ) 
 
 
 }
+// Give every added line its own unique key so Woo doesn’t merge them
+add_filter( 'woocommerce_add_cart_item_data', function( $cart_item_data, $product_id, $variation_id, $quantity ) {
+    $cart_item_data['tcf_unique_key'] = wp_generate_uuid4();
+    return $cart_item_data;
+}, 10, 4 );
 
-// Singleton accessor
-function tcf_ticket_engine() {
-    static $instance = null;
-    if ( $instance === null ) {
-        $instance = new TCF_Ticket_Engine();
+
+add_action( 'woocommerce_add_to_cart', 'tcf_split_cart_line_on_add', 10, 6 );
+
+function tcf_split_cart_line_on_add( $cart_item_key, $product_id, $quantity, $variation_id, $variation, $cart_item_data ) {
+    // Only care if they added more than 1 at once
+    if ( $quantity <= 1 ) {
+        return;
     }
-    return $instance;
+
+    // Make the original line quantity = 1
+    WC()->cart->set_quantity( $cart_item_key, 1, false );
+
+    // Add (quantity - 1) more individual lines, preserving variation + meta
+    for ( $i = 1; $i < $quantity; $i++ ) {
+        $extra_data = $cart_item_data;
+        // Make this line unique too
+        $extra_data['tcf_unique_key'] = wp_generate_uuid4();
+
+        WC()->cart->add_to_cart(
+            $product_id,
+            1,
+            $variation_id,
+            $variation,
+            $extra_data
+        );
+    }
+
+    // Woo will re-calculate totals on the next request / update_checkout
 }
+// Remove items if the quantity is set to zero
+function remove_individual_cart_items($cart_item_key) {
+    WC()->cart->remove_cart_item($cart_item_key);
+}
+// 	add_action('woocommerce_before_cart_item_quantity_zero', 'remove_individual_cart_items', 10, 1);
 
-// 1) Before totals: assign ticket_number once + apply price to ALL products
-add_action( 'woocommerce_before_calculate_totals', function( $cart ) {
-    if ( is_admin() && ! defined( 'DOING_AJAX' ) ) {
-        return;
-    }
-    if ( ! $cart instanceof WC_Cart ) {
-        return;
-    }
-
-    tcf_ticket_engine()->process_cart( $cart );
-}, 10, 1 );
-
-// 2) Copy ticket_number and prize into order item meta
-add_action( 'woocommerce_checkout_create_order_line_item', function( $item, $cart_item_key, $values, $order ) {
-    if ( ! empty( $values['ticket_number'] ) ) {
-        $item->add_meta_data( 'ticket_number', $values['ticket_number'], true );
-    }
-    if ( ! empty( $values['prize'] ) ) {
-        $item->add_meta_data( 'prize', $values['prize'], true );
-    }
-}, 10, 4 );
-
-
-// 3) Copy ticket_number and prize into order item meta
-add_action( 'woocommerce_checkout_create_order_line_item', function( $item, $cart_item_key, $values, $order ) {
-    if ( ! empty( $values['ticket_number'] ) ) {
-        $item->add_meta_data( 'ticket_number', $values['ticket_number'], true );
-    }
-    if ( ! empty( $values['prize'] ) ) {
-        $item->add_meta_data( 'prize', $values['prize'], true );
-    }
-}, 10, 4 );
-
-
+	
 function api_get_scratched_tickets($data) {
 	$cause = $data['cause'] ?? -1;
 	$subdomain = $data['subdomain'] ?? -1;
@@ -1077,23 +830,16 @@ add_action( 'rest_api_init', function () {
     register_rest_route( 's4c/v1/tickets', '/(?P<subdomain>[a-zA-Z0-9-]+)/(?P<cause>[a-zA-Z0-9-]+)/(?P<team>[a-zA-Z0-9-]+)', array(
         'methods'  => 'GET',
         'callback' => 'api_get_tickets',
-		'permission_callback' => 'custom_api_requires_authenticated_user',
-
-		
     ) );
 
     // Route without team
     register_rest_route( 's4c/v1/tickets', '/(?P<subdomain>[a-zA-Z0-9-]+)/(?P<cause>[a-zA-Z0-9-]+)', array(
         'methods'  => 'GET',
         'callback' => 'api_get_tickets',
-		        'permission_callback' => 'custom_api_requires_authenticated_user',
-
     ) );
 	register_rest_route( 's4c/v1/total', '/(?P<subdomain>[a-zA-Z0-9-]+)/(?P<cause>[a-zA-Z0-9-]+)', array(
         'methods'  => 'GET',
         'callback' => 'api_total_tickets_sold',
-		        'permission_callback' => 'custom_api_requires_authenticated_user',
-
     ) );
 	
 });
